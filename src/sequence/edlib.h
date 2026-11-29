@@ -226,6 +226,15 @@ extern "C" {
                                 const char* target, int targetLength,
                                 const EdlibAlignConfig config);
 
+    /**
+     * Fast NW edit distance for 4-symbol DNA arrays with values in [0, 3].
+     * Uses thread-local scratch buffers and single-pass Peq construction.
+     * Returns -1 if k >= 0 and edit distance exceeds k.
+     */
+    int edlibEditDistanceDna4(const unsigned char* query, int queryLength,
+                              const unsigned char* target, int targetLength,
+                              int k);
+
 
     /**
      * Builds cigar string from given alignment sequence.

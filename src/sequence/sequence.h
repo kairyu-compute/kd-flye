@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -130,6 +131,91 @@ public:
 		size_t id = (_data->chunks[index / NUCL_IN_CHUNK] >> 
 					 (index % NUCL_IN_CHUNK) * 2 ) & 3;
 		return !_complement ? id : ~id & 3;
+	}
+
+	void extractRaw(size_t start, size_t len, bool useHpc, std::vector<uint8_t>& out) const
+	{
+		out.resize(len);
+		if (len == 0) return;
+		uint8_t* dst = out.data();
+		const size_t* chunks = _data->chunks.data();
+		size_t outLen = 0;
+
+		if (!_complement)
+		{
+			size_t idx = start;
+			const size_t end = start + len;
+			uint8_t prev = 255;
+			while (idx < end)
+			{
+				const size_t wordIdx = idx >> 5;
+				const size_t offInWord = idx & 31;
+				const size_t remInWord = 32 - offInWord;
+				const size_t step = (end - idx < remInWord) ? (end - idx) : remInWord;
+				size_t word = chunks[wordIdx] >> (offInWord << 1);
+				if (!useHpc)
+				{
+					for (size_t k = 0; k < step; ++k)
+					{
+						dst[outLen++] = static_cast<uint8_t>(word & 3);
+						word >>= 2;
+					}
+				}
+				else
+				{
+					for (size_t k = 0; k < step; ++k)
+					{
+						const uint8_t b = static_cast<uint8_t>(word & 3);
+						word >>= 2;
+						if (b != prev)
+						{
+							dst[outLen++] = b;
+							prev = b;
+						}
+					}
+				}
+				idx += step;
+			}
+		}
+		else
+		{
+			size_t pos = _data->length - start;
+			size_t rem = len;
+			uint8_t prev = 255;
+			while (rem > 0)
+			{
+				const size_t lastIdx = pos - 1;
+				const size_t wordIdx = lastIdx >> 5;
+				const size_t inWord = (lastIdx & 31) + 1;
+				const size_t step = (rem < inWord) ? rem : inWord;
+				const size_t word = chunks[wordIdx];
+				size_t shift = (inWord - 1) << 1;
+				if (!useHpc)
+				{
+					for (size_t k = 0; k < step; ++k)
+					{
+						dst[outLen++] = static_cast<uint8_t>((~(word >> shift)) & 3);
+						shift -= 2;
+					}
+				}
+				else
+				{
+					for (size_t k = 0; k < step; ++k)
+					{
+						const uint8_t b = static_cast<uint8_t>((~(word >> shift)) & 3);
+						shift -= 2;
+						if (b != prev)
+						{
+							dst[outLen++] = b;
+							prev = b;
+						}
+					}
+				}
+				pos -= step;
+				rem -= step;
+			}
+		}
+		out.resize(outLen);
 	}
 	
 	//TODO: use the same shared buffer

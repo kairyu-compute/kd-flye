@@ -109,7 +109,11 @@ public:
 		}
 	}
 
-	size_t size() {return _size;}
+	size_t size() const {return _size;}
+
+	bool isSingleChunk() const {return _chunks.size() == 1;}
+
+	T* singleChunkData() {return _chunks.front();}
 
 	T& operator[](size_t index)
 	{

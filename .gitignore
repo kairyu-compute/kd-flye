@@ -2,15 +2,22 @@
 *.pyc
 *.o
 *.swp
+*.swo
 *.so
+*.dylib
 *.DS_Store
 *.egg-info
+__pycache__
 build
 dist
 
 bin/flye-modules
 bin/flye-minimap2
 bin/flye-samtools
+bin/huskyasm-modules
+bin/huskyasm-minimap2
+bin/huskyasm-samtools
+huskyasm/_bin/
 
 lib/minimap2/minimap2
 

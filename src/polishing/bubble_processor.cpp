@@ -89,7 +89,7 @@ void BubbleProcessor::parallelWorker()
 			}
 		}
 
-		Bubble bubble = _cachedBubbles.back();
+		Bubble bubble = std::move(_cachedBubbles.back());
 		_cachedBubbles.pop_back();
 
 		if (bubble.candidate.size() < MAX_BUBBLE &&
@@ -105,19 +105,24 @@ void BubbleProcessor::parallelWorker()
 			_stateMutex.lock();
 		}
 		
-		this->writeBubbles({bubble});
+		this->writeBubble(bubble);
 		if (_verbose) this->writeLog({bubble});
 	}
 }
 
 
+void BubbleProcessor::writeBubble(const Bubble& bubble)
+{
+	_consensusFile << ">" << bubble.header << " " << bubble.position
+		 		   << " " << bubble.branches.size() << " " << bubble.subPosition << '\n'
+		 		   << bubble.candidate << '\n';
+}
+
 void BubbleProcessor::writeBubbles(const std::vector<Bubble>& bubbles)
 {
-	for (auto& bubble : bubbles)
+	for (const auto& bubble : bubbles)
 	{
-		_consensusFile << ">" << bubble.header << " " << bubble.position
-			 		   << " " << bubble.branches.size() << " " << bubble.subPosition << std::endl
-			 		   << bubble.candidate << std::endl;
+		this->writeBubble(bubble);
 	}
 }
 
@@ -174,22 +179,21 @@ void BubbleProcessor::cacheBubbles(int maxRead)
 				       candidate.begin(), ::toupper);
 		
 		Bubble bubble;
-		bubble.candidate = candidate;
+		bubble.candidate = std::move(candidate);
 		bubble.header = elems[0].substr(1, std::string::npos);
 		bubble.position = std::stoi(elems[1]);
 		int numOfReads = std::stoi(elems[2]);
 		bubble.subPosition = std::stoi(elems[3]);
+		bubble.branches.reserve(numOfReads);
 
 		int count = 0;
 		while (count < numOfReads) 
 		{
-			if (buffer.empty()) break;
-
-			std::getline(_bubblesFile, buffer);
-			std::getline(_bubblesFile, buffer);
+			if (!std::getline(_bubblesFile, buffer)) break;
+			if (!std::getline(_bubblesFile, buffer)) break;
 			std::transform(buffer.begin(), buffer.end(), 
 				       	   buffer.begin(), ::toupper);
-			bubble.branches.push_back(buffer);
+			bubble.branches.push_back(std::move(buffer));
 			count++;
 		}
 		if (count != numOfReads)

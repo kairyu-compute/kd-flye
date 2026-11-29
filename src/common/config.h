@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <unistd.h>
 #include <unordered_map>
 #include <fstream>

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "huskyasm"
+version = "0.1.0rc1"
+description = "HuskyAsm: BSD-3-Clause ARM64-optimized Flye 2.9.7 long-read de novo assembler with advisory memory-budget scheduling"
+readme = "README.md"
+license = { text = "BSD-3-Clause" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Mikhail Kolmogorov (upstream Flye)" },
+    { name = "Kairyu Compute (HuskyAsm optimizations)" },
+]
+
+[project.scripts]
+huskyasm = "huskyasm.main:main"
+
+[tool.setuptools]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+

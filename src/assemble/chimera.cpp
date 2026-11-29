@@ -8,9 +8,11 @@
 #include <unordered_map>
 #include <iomanip>
 #include <cmath>
+#include <cstdint>
 
 #include "../common/config.h"
 #include "../common/logger.h"
+#include "../common/parallel.h"
 #include "chimera.h"
 
 
@@ -58,39 +60,51 @@ void ChimeraDetector::estimateGlobalCoverage()
 
 	int numSamples = std::min(1000, (int)_seqContainer.iterSeqs().size());
 	int sampleRate = (int)_seqContainer.iterSeqs().size() / numSamples;
-	//int minCoverage = _inputCoverage / 
-	//				(int)Config::get("max_coverage_drop_rate") + 1;
-	//int maxCoverage = _inputCoverage * 
-	//				(int)Config::get("max_coverage_drop_rate");
 	int flankSize = 0;
 
-	std::unordered_map<int32_t, int32_t> readHist;
-	std::vector<int32_t> covList;
-	
-	//std::ofstream fout("../cov_hist.txt");
+	std::vector<FastaRecord::Id> sampledIds;
+	sampledIds.reserve(numSamples + 64);
+	std::unordered_set<FastaRecord::Id> uniqueCanonSet;
+	std::vector<FastaRecord::Id> uniqueCanonIds;
+	uniqueCanonIds.reserve(numSamples + 64);
 
-	int64_t sum = 0;
-	int64_t num = 0;
 	for (const auto& seq : _seqContainer.iterSeqs())
 	{
 		if (rand() % sampleRate) continue;
-		auto coverage = this->getReadCoverage(seq.id, _ovlpContainer.lazySeqOverlaps(seq.id));
-		bool nonZero = false;
-		for (auto c : coverage) nonZero |= (c != 0);
-		if (!nonZero) continue;
-
-		for (size_t i = flankSize; i < coverage.size() - flankSize; ++i)
+		sampledIds.push_back(seq.id);
+		FastaRecord::Id canonId = seq.id.strand() ? seq.id : seq.id.rc();
+		if (uniqueCanonSet.insert(canonId).second)
 		{
-			{
-				++readHist[coverage[i]];
-				sum += coverage[i];
-				++num;
-				covList.push_back(coverage[i]);
-			}
+			uniqueCanonIds.push_back(canonId);
 		}
 	}
 
-	if (readHist.empty())
+	// Pre-populate overlap cache in parallel across unique canonical reads so
+	// forward and reverse strands of the same read are never computed twice.
+	std::function<void(const FastaRecord::Id&)> warmOverlaps =
+	[this](const FastaRecord::Id& canonId)
+	{
+		_ovlpContainer.lazySeqOverlaps(canonId);
+	};
+	processInParallel(uniqueCanonIds, warmOverlaps, Parameters::get().numThreads, false);
+
+	std::vector<int32_t> covList;
+	bool hasAny = false;
+	for (const auto& seqId : sampledIds)
+	{
+		auto coverage = this->getReadCoverage(seqId, _ovlpContainer.lazySeqOverlaps(seqId));
+		bool nonZero = false;
+		for (auto c : coverage) nonZero |= (c != 0);
+		if (!nonZero) continue;
+		hasAny = true;
+
+		for (size_t i = flankSize; i < coverage.size() - flankSize; ++i)
+		{
+			covList.push_back(coverage[i]);
+		}
+	}
+
+	if (!hasAny)
 	{
 		Logger::get().warning() << "No overlaps found!";
 		_overlapCoverage = 0;

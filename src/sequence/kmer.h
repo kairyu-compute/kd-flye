@@ -119,7 +119,7 @@ public:
 		return _representation < other._representation;
 	}
 
-	size_t numRepr() {return _representation;}
+	size_t numRepr() const {return _representation;}
 
 private:
 	KmerRepr _representation;
@@ -229,8 +229,6 @@ inline std::vector<KmerPosition> yieldMinimizers(const DnaSequence& sequence, in
 		KmerPosition kp;
 		size_t hash;
 	};
-	thread_local std::deque<KmerAndHash> miniQueue;
-	miniQueue.clear();
 
 	std::vector<KmerPosition> minimizers;
 	const size_t expectedSize = sequence.length() / window * 2;
@@ -245,35 +243,49 @@ inline std::vector<KmerPosition> yieldMinimizers(const DnaSequence& sequence, in
 		return minimizers;
 	}
 
+	// Power-of-two ring buffer avoids deque block allocations per read
+	size_t ringCap = 16;
+	while (ringCap <= static_cast<size_t>(window) + 2) ringCap <<= 1;
+	const size_t ringMask = ringCap - 1;
+	thread_local std::vector<KmerAndHash> ringBuf;
+	if (ringBuf.size() < ringCap)
+	{
+		ringBuf.resize(ringCap, {KmerPosition(Kmer(0), 0), 0});
+	}
+	size_t head = 0;
+	size_t tail = 0;
+
 	for (auto kmerPos : IterKmers(sequence))
 	{
 		auto stdKmer = kmerPos.kmer;
 		stdKmer.standardForm();
 		size_t curHash = stdKmer.hash();
-		
-		while (!miniQueue.empty() && miniQueue.back().hash > curHash)
+
+		while (head != tail && ringBuf[(tail - 1) & ringMask].hash > curHash)
 		{
-			miniQueue.pop_back();
+			--tail;
 		}
-		miniQueue.push_back({kmerPos, curHash});
-		if (miniQueue.front().kp.position <= kmerPos.position - window)
+		ringBuf[tail & ringMask] = {kmerPos, curHash};
+		++tail;
+
+		if (ringBuf[head & ringMask].kp.position <= kmerPos.position - window)
 		{
-			while (miniQueue.front().kp.position <= kmerPos.position - window)
+			while (head != tail && ringBuf[head & ringMask].kp.position <= kmerPos.position - window)
 			{
-				miniQueue.pop_front();
+				++head;
 			}
-			while (miniQueue.size() >= 2 && miniQueue[0].hash == miniQueue[1].hash)
+			while ((tail - head) >= 2 &&
+				   ringBuf[head & ringMask].hash == ringBuf[(head + 1) & ringMask].hash)
 			{
-				miniQueue.pop_front();
+				++head;
 			}
 		}
-		if (minimizers.empty() || minimizers.back().position != 
-								  miniQueue.front().kp.position)
+		if (minimizers.empty() || minimizers.back().position !=
+								  ringBuf[head & ringMask].kp.position)
 		{
-			minimizers.push_back(miniQueue.front().kp);
+			minimizers.push_back(ringBuf[head & ringMask].kp);
 		}
 	}
 
-	//Logger::get().debug() << _seqContainer.seqLen(seqId) << " " << minimizers.size();
 	return minimizers;
 }

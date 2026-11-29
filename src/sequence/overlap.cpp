@@ -127,7 +127,8 @@ OverlapDetector::getSeqOverlaps(const FastaRecord& fastaRec,
 
 	//outSuggestChimeric = false;
 	int32_t curLen = fastaRec.sequence.length();
-	std::vector<int32_t> curFilteredPos;
+	thread_local std::vector<int32_t> curFilteredPos;
+	curFilteredPos.clear();
 
 	//cache memory-intensive containers as
 	//many parallel memory allocations slow us down significantly
@@ -135,6 +136,8 @@ OverlapDetector::getSeqOverlaps(const FastaRecord& fastaRec,
 	thread_local std::vector<KmerMatch> matchesList;
 	thread_local std::vector<int32_t> scoreTable;
 	thread_local std::vector<int32_t> backtrackTable;
+	thread_local std::vector<size_t> orderedScores;
+	thread_local std::vector<std::pair<int32_t, int32_t>> kmerMatches;
 
 	static ChunkPool<KmerMatch> sharedChunkPool;	//shared accoress threads
 	BFContainer<KmerMatch> vecMatches(sharedChunkPool);
@@ -213,10 +216,20 @@ OverlapDetector::getSeqOverlaps(const FastaRecord& fastaRec,
 							(std::chrono::system_clock::now() - timeStart).count();
 	timeStart = std::chrono::system_clock::now();
 
-	std::sort(vecMatches.begin(), vecMatches.end(),
-			  [](const KmerMatch& k1, const KmerMatch& k2)
-			  {return k1.extId != k2.extId ? k1.extId < k2.extId : 
-			  								 k1.curPos < k2.curPos;});
+	auto matchCmp = [](const KmerMatch& k1, const KmerMatch& k2)
+	{
+		return k1.extId != k2.extId ? k1.extId < k2.extId :
+									  k1.curPos < k2.curPos;
+	};
+	if (vecMatches.isSingleChunk())
+	{
+		KmerMatch* rawData = vecMatches.singleChunkData();
+		std::sort(rawData, rawData + vecMatches.size(), matchCmp);
+	}
+	else
+	{
+		std::sort(vecMatches.begin(), vecMatches.end(), matchCmp);
+	}
 
 	timeKmerIndexSecond += std::chrono::duration_cast<std::chrono::duration<float>>
 								(std::chrono::system_clock::now() - timeStart).count();
@@ -395,10 +408,9 @@ OverlapDetector::getSeqOverlaps(const FastaRecord& fastaRec,
 		//backtracking
 		std::vector<OverlapRange> extOverlaps;
 		//std::vector<int32_t> shifts;
-		std::vector<std::pair<int32_t, int32_t>> kmerMatches;
 		
 		//initiate chains from the highest scores in the table (e.g. local maximums)
-		std::vector<size_t> orderedScores(numMatches);
+		orderedScores.resize(numMatches);
 		std::iota(orderedScores.begin(), orderedScores.end(), 0);
 		std::sort(orderedScores.begin(), orderedScores.end(),
 				  [](size_t a, size_t b) {return scoreTable[a] > scoreTable[b];});

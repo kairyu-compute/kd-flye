@@ -112,17 +112,8 @@ float getAlignmentCigarKsw(const DnaSequence& trgSeq, size_t trgBegin, size_t tr
 	thread_local std::vector<uint8_t> trgByte;
 	thread_local std::vector<uint8_t> qryByte;
 	buf.cleanIter();
-	trgByte.assign(trgLen, 0);
-	qryByte.assign(qryLen, 0);
-
-	for (size_t i = 0; i < trgLen; ++i)
-	{
-		trgByte[i] = trgSeq.atRaw(i + trgBegin);
-	}
-	for (size_t i = 0; i < qryLen; ++i)
-	{
-		qryByte[i] = qrySeq.atRaw(i + qryBegin);
-	}
+	trgSeq.extractRaw(trgBegin, trgLen, false, trgByte);
+	qrySeq.extractRaw(qryBegin, qryLen, false, qryByte);
 
 	//substitution matrix
 	int8_t a = matchScore;
@@ -243,42 +234,23 @@ float getAlignmentCigarKsw(const DnaSequence& trgSeq, size_t trgBegin, size_t tr
 float getAlignmentErrEdlib(const OverlapRange& ovlp, const DnaSequence& trgSeq,
 					  	   const DnaSequence& qrySeq, float maxAlnErr, bool useHpc)
 {
-	thread_local ThreadMemPool buf;
-	buf.cleanIter();
-
-	thread_local std::string trgStr;
-	thread_local std::string qryStr;
-	trgStr.clear();
-	qryStr.clear();
+	thread_local std::vector<uint8_t> trgBuf;
+	thread_local std::vector<uint8_t> qryBuf;
 	const int32_t trgLen = ovlp.curRange();
 	const int32_t qryLen = ovlp.extRange();
-	trgStr.reserve(trgLen);
-	qryStr.reserve(qryLen);
 
-	for (int32_t i = 0; i < trgLen; ++i)
-	{
-		char c = trgSeq.at(ovlp.curBegin + i);
-		if (!useHpc || i == 0 || trgStr.back() != c) trgStr.push_back(c);
-	}
-	for (int32_t i = 0; i < qryLen; ++i)
-	{
-		char c = qrySeq.at(ovlp.extBegin + i);
-		if (!useHpc || i == 0 || qryStr.back() != c) qryStr.push_back(c);
-	}
+	trgSeq.extractRaw(ovlp.curBegin, trgLen, useHpc, trgBuf);
+	qrySeq.extractRaw(ovlp.extBegin, qryLen, useHpc, qryBuf);
 
 	(void)maxAlnErr;
-	auto edlibCfg = edlibNewAlignConfig(-1, EDLIB_MODE_NW, 
-										EDLIB_TASK_DISTANCE, nullptr, 0);
-	auto result = edlibAlign(qryStr.data(), qryStr.length(),
-							 trgStr.data(), trgStr.length(),
-							 edlibCfg);
-	int editDist = result.editDistance;
-	edlibFreeAlignResult(result);
+	const int editDist = edlibEditDistanceDna4(qryBuf.data(), static_cast<int>(qryBuf.size()),
+											   trgBuf.data(), static_cast<int>(trgBuf.size()),
+											   -1);
 	if (editDist < 0)
 	{
 		return 1.0f;
 	}
-	return (float)editDist / std::max(qryStr.length(), trgStr.length());
+	return (float)editDist / std::max(qryBuf.size(), trgBuf.size());
 }
 
 

@@ -15,6 +15,8 @@
 #include "../common/config.h"
 #include "../common/memory_info.h"
 
+constexpr uint64_t VertexIndex::EMPTY_KEY;
+
 
 void VertexIndex::countKmers()
 {
@@ -106,22 +108,18 @@ void VertexIndex::buildIndexUnevenCoverage(int globalMinFreq, float selectRate,
 	_kmerCounter.clear();
 
 	Logger::get().debug() << "Sorting k-mer index";
-	for (const auto& kmerVec : _kmerIndex.lock_table())
-	{
-		std::sort(kmerVec.second.data, kmerVec.second.data + kmerVec.second.size,
-				  [](const IndexChunk& p1, const IndexChunk& p2)
-				  	{return p1.get() < p2.get();});
-	}
-	
+	size_t selectedKmers = _kmerIndex.size();
 	size_t totalEntries = 0;
 	for (const auto& kmerRec : _kmerIndex.lock_table())
 	{
 		totalEntries += kmerRec.second.size;
 	}
-	Logger::get().debug() << "Selected k-mers: " << _kmerIndex.size();
+	this->freezeIndex();
+
+	Logger::get().debug() << "Selected k-mers: " << selectedKmers;
 	Logger::get().debug() << "Index size: " << totalEntries;
 	Logger::get().debug() << "Mean k-mer index frequency: " 
-		<< (float)totalEntries / _kmerIndex.size();
+		<< (float)totalEntries / (selectedKmers ? selectedKmers : 1);
 }
 
 namespace
@@ -371,26 +369,112 @@ void VertexIndex::buildIndexMinimizers(int minCoverage, int wndLen)
 					  Parameters::get().numThreads, _outputProgress);
 
 	Logger::get().debug() << "Sorting k-mer index";
-	for (const auto& kmerVec : _kmerIndex.lock_table())
-	{
-		std::sort(kmerVec.second.data, kmerVec.second.data + kmerVec.second.size,
-				  [](const IndexChunk& p1, const IndexChunk& p2)
-				  	{return p1.get() < p2.get();});
-	}
-	
+	size_t selectedKmers = _kmerIndex.size();
 	size_t totalEntries = 0;
 	for (const auto& kmerRec : _kmerIndex.lock_table())
 	{
 		totalEntries += kmerRec.second.size;
 	}
-	Logger::get().debug() << "Selected k-mers: " << _kmerIndex.size();
+	this->freezeIndex();
+
+	Logger::get().debug() << "Selected k-mers: " << selectedKmers;
 	Logger::get().debug() << "K-mer index size: " << totalEntries;
 	Logger::get().debug() << "Mean k-mer frequency: " 
-		<< (float)totalEntries / _kmerIndex.size();
+		<< (float)totalEntries / (selectedKmers ? selectedKmers : 1);
 
-	float minimizerRate = (float)totalLen / totalEntries;
+	float minimizerRate = (float)totalLen / (totalEntries ? totalEntries : 1);
 	Logger::get().debug() << "Minimizer rate: " << minimizerRate;
 	_sampleRate = minimizerRate;
+}
+
+void VertexIndex::freezeIndex()
+{
+	std::vector<ReadVector> postingLists;
+	{
+		auto locked = _kmerIndex.lock_table();
+		const size_t n = locked.size();
+		postingLists.reserve(n);
+
+		size_t cap = 1024;
+		while (cap < n * 2 + 1) cap <<= 1;
+		_flatIndex.assign(cap, FlatIndexSlot{EMPTY_KEY, 0, nullptr});
+		_flatMask = cap - 1;
+
+		for (const auto& kv : locked)
+		{
+			const ReadVector& rv = kv.second;
+			if (rv.size > 1)
+			{
+				postingLists.push_back(rv);
+			}
+			const uint64_t key = kv.first.numRepr();
+			size_t idx = kv.first.hash() & _flatMask;
+			while (_flatIndex[idx].key != EMPTY_KEY)
+			{
+				idx = (idx + 1) & _flatMask;
+			}
+			_flatIndex[idx] = {key, rv.size, rv.data};
+		}
+	}
+
+	if (!postingLists.empty())
+	{
+		const size_t numChunks = std::min<size_t>(
+			postingLists.size(),
+			std::max<size_t>(1, Parameters::get().numThreads * 8));
+		std::vector<size_t> chunkIds(numChunks);
+		for (size_t i = 0; i < numChunks; ++i) chunkIds[i] = i;
+
+		std::function<void(const size_t&)> sortChunk =
+		[&postingLists, numChunks](const size_t& cid)
+		{
+			const size_t begin = (postingLists.size() * cid) / numChunks;
+			const size_t end = (postingLists.size() * (cid + 1)) / numChunks;
+			for (size_t i = begin; i < end; ++i)
+			{
+				const ReadVector& rv = postingLists[i];
+				std::sort(rv.data, rv.data + rv.size,
+						  [](const IndexChunk& p1, const IndexChunk& p2)
+						  {return p1.get() < p2.get();});
+			}
+		};
+		processInParallel(chunkIds, sortChunk, Parameters::get().numThreads, false);
+	}
+
+	{
+		auto lockedRep = _repetitiveKmers.lock_table();
+		const size_t nRep = lockedRep.size();
+		if (nRep > 0)
+		{
+			size_t cap = 256;
+			while (cap < nRep * 2 + 1) cap <<= 1;
+			_flatRepetitive.assign(cap, EMPTY_KEY);
+			_flatRepMask = cap - 1;
+			for (const auto& kv : lockedRep)
+			{
+				const uint64_t key = kv.first.numRepr();
+				size_t idx = kv.first.hash() & _flatRepMask;
+				while (_flatRepetitive[idx] != EMPTY_KEY)
+				{
+					idx = (idx + 1) & _flatRepMask;
+				}
+				_flatRepetitive[idx] = key;
+			}
+			_hasRepetitiveKmers = true;
+		}
+		else
+		{
+			_flatRepetitive.clear();
+			_flatRepMask = 0;
+			_hasRepetitiveKmers = false;
+		}
+	}
+
+	_frozen = true;
+	_kmerIndex.clear();
+	_kmerIndex.reserve(0);
+	_repetitiveKmers.clear();
+	_repetitiveKmers.reserve(0);
 }
 
 
@@ -401,6 +485,17 @@ void VertexIndex::clear()
 
 	_kmerIndex.clear();
 	_kmerIndex.reserve(0);
+	_repetitiveKmers.clear();
+	_repetitiveKmers.reserve(0);
+
+	_flatIndex.clear();
+	_flatIndex.shrink_to_fit();
+	_flatRepetitive.clear();
+	_flatRepetitive.shrink_to_fit();
+	_frozen = false;
+	_hasRepetitiveKmers = false;
+	_flatMask = 0;
+	_flatRepMask = 0;
 
 	_kmerCounter.clear();
 	//_kmerCounts.reserve(0);

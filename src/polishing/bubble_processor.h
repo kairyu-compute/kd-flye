@@ -32,6 +32,7 @@ public:
 private:
 	void parallelWorker();
 	void cacheBubbles(int numBubbles);
+	void writeBubble(const Bubble& bubble);
 	void writeBubbles(const std::vector<Bubble>& bubbles);
 	void writeLog(const std::vector<Bubble>& bubbles);
 

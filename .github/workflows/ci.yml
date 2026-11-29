@@ -1,0 +1,68 @@
+name: HuskyAsm CI
+
+on:
+  push:
+    branches: [main, "release/*"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build and Parity Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev libdeflate-dev libcurl4-openssl-dev
+
+      - name: Install native build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libdeflate
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build native binaries and verify architecture flags
+        run: |
+          uname -a
+          make THREADS=4
+          ls -lh bin/
+          if [ "$(uname -m)" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then
+            test -f lib/minimap2/ksw2_extz2_neon.o
+            echo "Verified ARM64 NEON ksw2 object built"
+          fi
+
+      - name: Install huskyasm into isolated virtual environment
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --upgrade pip setuptools wheel
+          .ci-venv/bin/python -m pip install --no-build-isolation .
+          test ! -e .ci-venv/bin/flye
+          env PATH="/usr/bin:/bin" .ci-venv/bin/huskyasm --version
+
+      - name: Run compact deterministic assembly and parity test
+        run: |
+          .ci-venv/bin/python tests/ci_huskyasm_parity.py \
+            --mode ci \
+            --huskyasm "$(pwd)/.ci-venv/bin/huskyasm" \
+            --threads 4
+
+      - name: Verify clean fallback build without libdeflate
+        run: |
+          make clean
+          make USE_LIBDEFLATE=0 THREADS=4
+          ./bin/huskyasm --version

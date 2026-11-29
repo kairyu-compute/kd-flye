@@ -14,7 +14,7 @@ int main(int argc, char** argv)
 {
 	if (argc < 2)
 	{
-		std::cerr << "Usage: flye-modules [assemble | repeat | contigger | polisher] ..." 
+		std::cerr << "Usage: huskyasm-modules [assemble | repeat | contigger | polisher] ..." 
 				  << std::endl;
 		return 1;
 	}
@@ -37,7 +37,7 @@ int main(int argc, char** argv)
 	}
 	else
 	{
-		std::cerr << "Usage: flye-modules [assemble | repeat | contigger | polisher] ..." 
+		std::cerr << "Usage: huskyasm-modules [assemble | repeat | contigger | polisher] ..." 
 				  << std::endl;
 		return 1;
 	}

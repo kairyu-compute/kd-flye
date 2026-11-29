@@ -8,10 +8,193 @@
 #include <iostream>
 #include <random>
 #include <algorithm>
+#include <cstring>
+#include <cstdio>
+#include <cstdint>
 #include <zlib.h>
+#ifdef HAVE_LIBDEFLATE
+#include <libdeflate.h>
+#endif
 
 #include "sequence_container.h"
 #include "../common/logger.h"
+
+namespace
+{
+	class FastLineReader
+	{
+	public:
+		explicit FastLineReader(const std::string& fileName):
+			_memPos(0), _useMem(false), _gz(nullptr),
+			_bufPos(0), _bufLen(0), _eof(false)
+		{
+#ifdef HAVE_LIBDEFLATE
+			if (this->tryLoadLibdeflateGzip(fileName))
+			{
+				_useMem = true;
+				return;
+			}
+#endif
+			_gz = gzopen(fileName.c_str(), "rb");
+			if (!_gz)
+			{
+				throw SequenceContainer::ParseException("Can't open reads file");
+			}
+			gzbuffer(_gz, 128 * 1024);
+			_streamBuf.resize(1024 * 1024);
+		}
+
+		~FastLineReader()
+		{
+			if (_gz)
+			{
+				gzclose(_gz);
+				_gz = nullptr;
+			}
+		}
+
+		bool nextLine(std::string& out)
+		{
+			out.clear();
+			if (_useMem)
+			{
+				if (_memPos >= _memBuf.size()) return false;
+				const char* base = reinterpret_cast<const char*>(_memBuf.data());
+				const size_t rem = _memBuf.size() - _memPos;
+				const void* nl = std::memchr(base + _memPos, '\n', rem);
+				if (nl)
+				{
+					const size_t len = static_cast<const char*>(nl) - (base + _memPos);
+					out.assign(base + _memPos, len);
+					_memPos += len + 1;
+				}
+				else
+				{
+					out.assign(base + _memPos, rem);
+					_memPos = _memBuf.size();
+				}
+				if (!out.empty() && out.back() == '\r') out.pop_back();
+				return true;
+			}
+
+			bool gotAny = false;
+			for (;;)
+			{
+				if (_bufPos < _bufLen)
+				{
+					const char* cur = _streamBuf.data() + _bufPos;
+					const size_t rem = _bufLen - _bufPos;
+					const void* nl = std::memchr(cur, '\n', rem);
+					if (nl)
+					{
+						const size_t len = static_cast<const char*>(nl) - cur;
+						out.append(cur, len);
+						_bufPos += len + 1;
+						gotAny = true;
+						break;
+					}
+					out.append(cur, rem);
+					_bufPos = _bufLen;
+					gotAny = true;
+				}
+				if (_eof) break;
+				int n = gzread(_gz, _streamBuf.data(), static_cast<unsigned int>(_streamBuf.size()));
+				if (n <= 0)
+				{
+					_eof = true;
+					break;
+				}
+				_bufPos = 0;
+				_bufLen = static_cast<size_t>(n);
+			}
+			if (!gotAny) return false;
+			if (!out.empty() && out.back() == '\r') out.pop_back();
+			return true;
+		}
+
+	private:
+#ifdef HAVE_LIBDEFLATE
+		bool tryLoadLibdeflateGzip(const std::string& fileName)
+		{
+			static const size_t MAX_COMP_BYTES = 128ULL * 1024ULL * 1024ULL;
+			static const size_t MAX_OUT_BYTES = 512ULL * 1024ULL * 1024ULL;
+
+			FILE* fp = std::fopen(fileName.c_str(), "rb");
+			if (!fp) return false;
+
+			uint8_t magic[2] = {0, 0};
+			if (std::fread(magic, 1, 2, fp) != 2 || magic[0] != 0x1f || magic[1] != 0x8b)
+			{
+				std::fclose(fp);
+				return false;
+			}
+			if (std::fseek(fp, 0, SEEK_END) != 0)
+			{
+				std::fclose(fp);
+				return false;
+			}
+			long fsize = std::ftell(fp);
+			if (fsize < 18 || static_cast<size_t>(fsize) > MAX_COMP_BYTES)
+			{
+				std::fclose(fp);
+				return false;
+			}
+			const size_t compSize = static_cast<size_t>(fsize);
+			std::rewind(fp);
+
+			std::vector<uint8_t> compBuf(compSize);
+			if (std::fread(compBuf.data(), 1, compSize, fp) != compSize)
+			{
+				std::fclose(fp);
+				return false;
+			}
+			std::fclose(fp);
+
+			const uint32_t isize =
+				static_cast<uint32_t>(compBuf[compSize - 4]) |
+				(static_cast<uint32_t>(compBuf[compSize - 3]) << 8) |
+				(static_cast<uint32_t>(compBuf[compSize - 2]) << 16) |
+				(static_cast<uint32_t>(compBuf[compSize - 1]) << 24);
+			if (isize == 0 || isize > MAX_OUT_BYTES)
+			{
+				return false;
+			}
+
+			libdeflate_decompressor* dec = libdeflate_alloc_decompressor();
+			if (!dec) return false;
+
+			_memBuf.resize(isize);
+			size_t actualIn = 0;
+			size_t actualOut = 0;
+			enum libdeflate_result res = libdeflate_gzip_decompress_ex(
+				dec, compBuf.data(), compSize,
+				_memBuf.data(), _memBuf.size(),
+				&actualIn, &actualOut);
+			libdeflate_free_decompressor(dec);
+
+			// Require full single-member consumption; multi-member / BGZF falls back to streaming gzread.
+			if (res != LIBDEFLATE_SUCCESS || actualIn != compSize)
+			{
+				_memBuf.clear();
+				_memBuf.shrink_to_fit();
+				return false;
+			}
+			_memBuf.resize(actualOut);
+			return true;
+		}
+#endif
+
+		std::vector<uint8_t> _memBuf;
+		size_t _memPos;
+		bool _useMem;
+
+		gzFile _gz;
+		std::vector<char> _streamBuf;
+		size_t _bufPos;
+		size_t _bufLen;
+		bool _eof;
+	};
+}
 
 size_t SequenceContainer::g_nextSeqId = 0;
 
@@ -145,14 +328,7 @@ const FastaRecord&
 size_t SequenceContainer::readFasta(std::vector<FastaRecord>& record, 
 									const std::string& fileName)
 {
-	size_t BUF_SIZE = 32 * 1024 * 1024;
-	char* rawBuffer = new char[BUF_SIZE];
-	auto* fd = gzopen(fileName.c_str(), "rb");
-	if (!fd)
-	{
-		delete[] rawBuffer;
-		throw ParseException("Can't open reads file");
-	}
+	FastLineReader reader(fileName);
 
 	record.clear();
 	int lineNo = 1;
@@ -161,24 +337,9 @@ size_t SequenceContainer::readFasta(std::vector<FastaRecord>& record,
 	std::string nextLine;
 	try
 	{
-		while(!gzeof(fd))
+		while (reader.nextLine(nextLine))
 		{
-			//get a new line
-			for (;;)
-			{
-				char* read = gzgets(fd, rawBuffer, BUF_SIZE);
-				if (!read) break;
-				nextLine += read;
-				if (nextLine.empty()) break;
-				if (nextLine.back() == '\n')
-				{
-					nextLine.pop_back();
-					break;
-				}
-			}
-
 			if (nextLine.empty()) continue;
-			if (nextLine.back() == '\r') nextLine.pop_back();
 
 			if (nextLine[0] == '>')
 			{
@@ -197,12 +358,10 @@ size_t SequenceContainer::readFasta(std::vector<FastaRecord>& record,
 			else
 			{
 				this->validateSequence(nextLine);
-				std::copy(nextLine.begin(), nextLine.end(), 
-						  std::back_inserter(sequence));
+				sequence.append(nextLine);
 			}
 
 			++lineNo;
-			nextLine.clear();
 		}
 		
 		if (sequence.empty()) throw ParseException("empty sequence");
@@ -218,27 +377,16 @@ size_t SequenceContainer::readFasta(std::vector<FastaRecord>& record,
 	{
 		std::stringstream ss;
 		ss << "parse error in " << fileName << " on line " << lineNo << ": " << e.what();
-		gzclose(fd);
 		throw ParseException(ss.str());
 	}
 
-	delete[] rawBuffer;
-	gzclose(fd);
 	return record.size();
 }
 
 size_t SequenceContainer::readFastq(std::vector<FastaRecord>& record, 
 									const std::string& fileName)
 {
-
-	size_t BUF_SIZE = 32 * 1024 * 1024;
-	char* rawBuffer = new char[BUF_SIZE];
-	auto* fd = gzopen(fileName.c_str(), "rb");
-	if (!fd)
-	{
-		delete[] rawBuffer;
-		throw ParseException("Can't open reads file");
-	}
+	FastLineReader reader(fileName);
 
 	record.clear();
 	int lineNo = 1;
@@ -247,28 +395,13 @@ size_t SequenceContainer::readFastq(std::vector<FastaRecord>& record,
 	std::string nextLine;
 	try
 	{
-		while (!gzeof(fd))
+		while (reader.nextLine(nextLine))
 		{
-			//get a new line
-			for (;;)
-			{
-				char* read = gzgets(fd, rawBuffer, BUF_SIZE);
-				if (!read) break;
-				nextLine += read;
-				if (nextLine.empty()) break;
-				if (nextLine.back() == '\n')
-				{
-					nextLine.pop_back();
-					break;
-				}
-			}
-
 			if (nextLine.empty()) 
 			{
 				stateCounter = (stateCounter + 1) % 4;
 				continue;
 			}
-			if (nextLine.back() == '\r') nextLine.pop_back();
 
 			if (stateCounter == 0)
 			{
@@ -288,19 +421,15 @@ size_t SequenceContainer::readFastq(std::vector<FastaRecord>& record,
 			}
 			stateCounter = (stateCounter + 1) % 4;
 			++lineNo;
-			nextLine.clear();
 		}
 	}
 	catch (ParseException& e)
 	{
 		std::stringstream ss;
 		ss << "parse error in " << fileName << " on line " << lineNo << ": " << e.what();
-		gzclose(fd);
 		throw ParseException(ss.str());
 	}
 
-	gzclose(fd);
-	delete[] rawBuffer;
 	return record.size();
 }
 

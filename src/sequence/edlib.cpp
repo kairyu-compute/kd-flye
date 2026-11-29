@@ -755,7 +755,11 @@ static int myersCalcEditDistanceNW(const Word* const Peq, const int W, const int
     int lastBlock = min(maxNumBlocks, ceilDiv(min(k, (k + queryLength - targetLength) / 2) + 1, WORD_SIZE)) - 1;
     Block* bl; // Current block
 
-    Block* blocks = new Block[maxNumBlocks];
+    thread_local std::vector<Block> blocksBuf;
+    if (static_cast<int>(blocksBuf.size()) < maxNumBlocks) {
+        blocksBuf.resize(maxNumBlocks);
+    }
+    Block* blocks = blocksBuf.data();
 
     // Initialize P, M and score
     bl = blocks;
@@ -836,9 +840,10 @@ static int myersCalcEditDistanceNW(const Word* const Peq, const int W, const int
 
         // TODO: consider if this part is useful, it does not seem to help much
         if (c % STRONG_REDUCE_NUM == 0) { // Every some columns do more expensive but more efficient reduction
+            int scores[WORD_SIZE];
             while (lastBlock >= firstBlock) {
                 // If all cells outside of band, remove block
-                vector<int> scores = getBlockCellValues(*bl);
+                readBlockReverse(*bl, scores);
                 int numCells = lastBlock == maxNumBlocks - 1 ? WORD_SIZE - W : WORD_SIZE;
                 int r = lastBlock * WORD_SIZE + numCells - 1;
                 bool reduce = true;
@@ -856,7 +861,7 @@ static int myersCalcEditDistanceNW(const Word* const Peq, const int W, const int
 
             while (firstBlock <= lastBlock) {
                 // If all cells outside of band, remove block
-                vector<int> scores = getBlockCellValues(blocks[firstBlock]);
+                readBlockReverse(blocks[firstBlock], scores);
                 int numCells = firstBlock == maxNumBlocks - 1 ? WORD_SIZE - W : WORD_SIZE;
                 int r = firstBlock * WORD_SIZE + numCells - 1;
                 bool reduce = true;
@@ -876,7 +881,6 @@ static int myersCalcEditDistanceNW(const Word* const Peq, const int W, const int
         // If band stops to exist finish
         if (lastBlock < firstBlock) {
             *bestScore_ = *position_ = -1;
-            delete[] blocks;
             return EDLIB_STATUS_OK;
         }
         //------------------------------------------------------------------//
@@ -906,7 +910,6 @@ static int myersCalcEditDistanceNW(const Word* const Peq, const int W, const int
             }
             *bestScore_ = -1;
             *position_ = targetStopPosition;
-            delete[] blocks;
             return EDLIB_STATUS_OK;
         }
         //----------------------------------------------------//
@@ -916,17 +919,17 @@ static int myersCalcEditDistanceNW(const Word* const Peq, const int W, const int
 
     if (lastBlock == maxNumBlocks - 1) { // If last block of last column was calculated
         // Obtain best score from block -> it is complicated because query is padded with W cells
-        int bestScore = getBlockCellValues(blocks[lastBlock])[W];
+        int scores[WORD_SIZE];
+        readBlockReverse(blocks[lastBlock], scores);
+        int bestScore = scores[W];
         if (bestScore <= k) {
             *bestScore_ = bestScore;
             *position_ = targetLength - 1;
-            delete[] blocks;
             return EDLIB_STATUS_OK;
         }
     }
 
     *bestScore_ = *position_ = -1;
-    delete[] blocks;
     return EDLIB_STATUS_OK;
 }
 
@@ -1473,6 +1476,71 @@ extern "C" EdlibAlignConfig edlibNewAlignConfig(int k, EdlibAlignMode mode, Edli
 
 extern "C" EdlibAlignConfig edlibDefaultAlignConfig(void) {
     return edlibNewAlignConfig(-1, EDLIB_MODE_NW, EDLIB_TASK_DISTANCE, NULL, 0);
+}
+
+extern "C" int edlibEditDistanceDna4(const unsigned char* const query, const int queryLength,
+                                     const unsigned char* const target, const int targetLength,
+                                     int k) {
+    if (queryLength == 0 || targetLength == 0) {
+        int dist = std::max(queryLength, targetLength);
+        return (k >= 0 && dist > k) ? -1 : dist;
+    }
+
+    const int maxNumBlocks = ceilDiv(queryLength, WORD_SIZE);
+    const int W = maxNumBlocks * WORD_SIZE - queryLength;
+
+    thread_local std::vector<Word> peqBuf;
+    const size_t peqSize = static_cast<size_t>(4) * static_cast<size_t>(maxNumBlocks);
+    if (peqBuf.size() < peqSize) {
+        peqBuf.resize(peqSize);
+    }
+    Word* const Peq = peqBuf.data();
+
+    const int fullBlocks = queryLength / WORD_SIZE;
+    for (int b = 0; b < fullBlocks; ++b) {
+        const unsigned char* q = query + b * WORD_SIZE;
+        Word p[4] = {0, 0, 0, 0};
+        for (int i = 0; i < WORD_SIZE; ++i) {
+            p[q[i] & 3] |= (WORD_1 << i);
+        }
+        Peq[0 * maxNumBlocks + b] = p[0];
+        Peq[1 * maxNumBlocks + b] = p[1];
+        Peq[2 * maxNumBlocks + b] = p[2];
+        Peq[3 * maxNumBlocks + b] = p[3];
+    }
+    if (fullBlocks < maxNumBlocks) {
+        const int b = fullBlocks;
+        const int rem = queryLength - b * WORD_SIZE;
+        const unsigned char* q = query + b * WORD_SIZE;
+        const Word pad = ~static_cast<Word>(0) << rem;
+        Word p[4] = {pad, pad, pad, pad};
+        for (int i = 0; i < rem; ++i) {
+            p[q[i] & 3] |= (WORD_1 << i);
+        }
+        Peq[0 * maxNumBlocks + b] = p[0];
+        Peq[1 * maxNumBlocks + b] = p[1];
+        Peq[2 * maxNumBlocks + b] = p[2];
+        Peq[3 * maxNumBlocks + b] = p[3];
+    }
+
+    int editDistance = -1;
+    int positionNW = -1;
+    AlignmentData* alignData = NULL;
+    bool dynamicK = false;
+    if (k < 0) {
+        dynamicK = true;
+        k = std::max(WORD_SIZE, std::abs(targetLength - queryLength) + WORD_SIZE);
+    }
+
+    do {
+        myersCalcEditDistanceNW(Peq, W, maxNumBlocks,
+                                queryLength, target, targetLength,
+                                k, &editDistance, &positionNW,
+                                false, &alignData, -1);
+        k *= 2;
+    } while (dynamicK && editDistance == -1);
+
+    return editDistance;
 }
 
 extern "C" void edlibFreeAlignResult(EdlibAlignResult result) {

@@ -73,6 +73,8 @@ public:
 	VertexIndex(const SequenceContainer& seqContainer):
 		_seqContainer(seqContainer), _outputProgress(false), 
 		_sampleRate(1.0f), _repetitiveFrequency(0),
+		_frozen(false), _hasRepetitiveKmers(false),
+		_flatMask(0), _flatRepMask(0),
 		_kmerCounter(seqContainer)
 		//_solidMultiplier(1)
 		//_flankRepeatSize(flankRepeatSize)
@@ -220,15 +222,13 @@ public:
 	IterHelper iterKmerPos(Kmer kmer) const
 	{
 		bool revComp = kmer.standardForm();
-		return IterHelper(_kmerIndex.find(kmer), revComp,
+		return IterHelper(this->findCanonical(kmer), revComp,
 						  _seqContainer);
 	}
 
 	IterHelper iterKmerPosCanonical(Kmer stdKmer, bool revComp) const
 	{
-		ReadVector rv;
-		_kmerIndex.find(stdKmer, rv);
-		return IterHelper(rv, revComp, _seqContainer);
+		return IterHelper(this->findCanonical(stdKmer), revComp, _seqContainer);
 	}
 
 	//__attribute__((always_inline))
@@ -241,20 +241,31 @@ public:
 	bool isRepetitive(Kmer kmer) const
 	{
 		kmer.standardForm();
-		return _repetitiveKmers.contains(kmer);
+		return this->isRepetitiveCanonical(kmer);
 	}
 
 	bool isRepetitiveCanonical(Kmer stdKmer) const
 	{
+		if (_frozen)
+		{
+			if (!_hasRepetitiveKmers) return false;
+			const uint64_t key = stdKmer.numRepr();
+			size_t idx = stdKmer.hash() & _flatRepMask;
+			while (true)
+			{
+				const uint64_t slotKey = _flatRepetitive[idx];
+				if (slotKey == key) return true;
+				if (slotKey == EMPTY_KEY) return false;
+				idx = (idx + 1) & _flatRepMask;
+			}
+		}
 		return _repetitiveKmers.contains(stdKmer);
 	}
 	
 	size_t kmerFreq(Kmer kmer) const
 	{
 		kmer.standardForm();
-		ReadVector rv;
-		_kmerIndex.find(kmer, rv);
-		return rv.size;
+		return this->findCanonical(kmer).size;
 	}
 
 	void outputProgress(bool set) 
@@ -287,12 +298,54 @@ private:
 
 	void allocateIndexMemory();
 	void filterFrequentKmers(int minCoverage, float rate);
+	void freezeIndex();
+
+	static constexpr uint64_t EMPTY_KEY = ~static_cast<uint64_t>(0);
+
+	struct FlatIndexSlot
+	{
+		uint64_t key;
+		uint32_t size;
+		IndexChunk* data;
+	};
+
+	inline ReadVector findCanonical(Kmer stdKmer) const
+	{
+		if (_frozen)
+		{
+			if (_flatIndex.empty()) return ReadVector();
+			const uint64_t key = stdKmer.numRepr();
+			size_t idx = stdKmer.hash() & _flatMask;
+			while (true)
+			{
+				const FlatIndexSlot& slot = _flatIndex[idx];
+				if (slot.key == key)
+				{
+					ReadVector rv(slot.size, slot.size);
+					rv.data = slot.data;
+					return rv;
+				}
+				if (slot.key == EMPTY_KEY)
+				{
+					return ReadVector();
+				}
+				idx = (idx + 1) & _flatMask;
+			}
+		}
+		ReadVector rv;
+		_kmerIndex.find(stdKmer, rv);
+		return rv;
+	}
 
 	const SequenceContainer& _seqContainer;
 	//KmerDistribution 		 _kmerDistribution;
 	bool    _outputProgress;
 	float   _sampleRate;
 	size_t  _repetitiveFrequency;
+	bool    _frozen;
+	bool    _hasRepetitiveKmers;
+	size_t  _flatMask;
+	size_t  _flatRepMask;
 	//int32_t _solidMultiplier;
 
 	const size_t MEM_CHUNK = 32 * 1024 * 1024 / sizeof(IndexChunk);
@@ -301,6 +354,9 @@ private:
 	cuckoohash_map<Kmer, ReadVector> _kmerIndex;
 	//cuckoohash_map<Kmer, size_t> 	 _kmerCounts;
 	cuckoohash_map<Kmer, char> 	 	 _repetitiveKmers;
+
+	std::vector<FlatIndexSlot> _flatIndex;
+	std::vector<uint64_t>      _flatRepetitive;
 
 	KmerCounter _kmerCounter;
 };
